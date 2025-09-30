@@ -1,3 +1,6 @@
 /images
 /logs
 .venv
+venv
+images
+logs
