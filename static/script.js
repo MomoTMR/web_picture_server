@@ -59,21 +59,6 @@ document.addEventListener('DOMContentLoaded', () => {
         })
     })
 
-    function loadImagesFromLocalStorage() {
-        const storedImages = localStorage.getItem('uploadedImages');
-        if (storedImages) {
-            try {
-                uploadedImages = JSON.parse(storedImages);
-                renderImages();
-            } catch (e) {
-                console.error("Ошибка при парсинге 'uploadedImages' из localStorage:", e);
-                uploadedImages = [];
-            }}}
-
-        function saveImagesToLocalStorage() {
-    localStorage.setItem('uploadedImages', JSON.stringify(uploadedImages));
-    }
-
         // --- ЛОГИКА UPLOAD ---
         function handleFileUpload(file) {
             urlInput.value = '';
@@ -91,7 +76,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (data.status === 'success') {
                     urlInput.value = data.url;
                     uploadedImages.push({ id: Date.now(), name: file.name, url: data.url });
-                    saveImagesToLocalStorage();
                     if (imagesView.classList.contains('hidden')) {
                     } else {
                         renderImages();
@@ -134,33 +118,87 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
-        function renderImages() {
-            imageList.innerHTML = '';
-            if (uploadedImages.length === 0) {
-                imageList.innerHTML = '<p style="text-align:center; color: var(--text-muted); padding: 20px;">No images uploaded yet.</p>';
-                return;
+        let currentPage = 1;
+
+        async function renderImages(page = 1) {
+            try {
+                const response = await fetch(`/images-list?page=${page}`);
+                const data = await response.json();
+                console.log(data);
+                console.log(data.pagination);
+                console.log(data.images);
+                console.log(data.images.length);
+
+                imageList.innerHTML = '';
+                const paginationContainer = document.getElementById('pagination');
+
+                if (data.images.length === 0) {
+                    imageList.innerHTML = '<p style="text-align:center;">Нет изображений</p>';
+                    paginationContainer.innerHTML = ''; // Очищаем пагинацию если нет изображений
+                    return;
+                }
+
+                // Отрисовка изображений
+                data.images.forEach(image => {
+                    const templateClone = imageItemTemplate.content.cloneNode(true);
+                    templateClone.querySelector('.image-item').dataset.id = image.id;
+                    templateClone.querySelector('.image-item__name span').textContent = image.original_name;
+                    const urlLink = templateClone.querySelector('.image-item__url a');
+                    urlLink.href = `/images/${image.filename}`;
+                    urlLink.textContent = `/images/${image.filename}`;
+                    imageList.appendChild(templateClone);
+                });
+
+                // Обновление пагинации
+                if (paginationContainer) {
+                    paginationContainer.innerHTML = `
+                        <button id="prev-page" ${!data.pagination.has_prev ? 'disabled' : ''}>
+                            Предыдущая страница
+                        </button>
+                        <span>Страница ${data.pagination.current_page} из ${data.pagination.total_pages}</span>
+                        <button id="next-page" ${!data.pagination.has_next ? 'disabled' : ''}>
+                            Следующая страница
+                        </button>
+                    `;
+
+                    // Обработчики пагинации
+                    document.getElementById('prev-page')?.addEventListener('click', () => {
+                        if (currentPage > 1) {
+                            currentPage--;
+                            renderImages(currentPage);
+                        }
+                    });
+
+                    document.getElementById('next-page')?.addEventListener('click', () => {
+                        if (data.pagination.has_next) {
+                            currentPage++;
+                            renderImages(currentPage);
+                        }
+                    });
+                }
+
+            } catch (e) {
+                console.error('Ошибка загрузки списка:', e);
+                const paginationContainer = document.getElementById('pagination');
+                if (paginationContainer) {
+                    paginationContainer.innerHTML = ''; // Очищаем пагинацию в случае ошибки
+                }
             }
-            uploadedImages.forEach(image => {
-                const templateClone = imageItemTemplate.content.cloneNode(true);
-                templateClone.querySelector('.image-item').dataset.id = image.id;
-                templateClone.querySelector('.image-item__name span').textContent = image.name;
-                const urlLink = templateClone.querySelector('.image-item__url a');
-                urlLink.href = image.url;
-                urlLink.textContent = image.url;
-                imageList.appendChild(templateClone);
-            });
         }
 
-        imageList.addEventListener('click', (e) => {
-            const deleteButton = e.target.closest('.delete-btn');
-            if (deleteButton) {
-                const listItem = e.target.closest('.image-item');
-                const imageId = parseInt(listItem.dataset.id, 10);
-                uploadedImages = uploadedImages.filter(img => img.id !== imageId);
-                saveImagesToLocalStorage();
-                renderImages();
+        imageList.addEventListener('click', async (e) => {
+                const deleteButton = e.target.closest('.delete-btn');
+                if (deleteButton) {
+                    const listItem = e.target.closest('.image-item');
+                    const imageId = listItem.dataset.id;
+                if (confirm('Удалить изображение?')) {
+                     try {
+                         const response = await fetch(`/delete/${imageId}`, { method: 'DELETE' });
+                        if (response.ok)
+                            renderImages();
+            } catch (e) {
+                console.error('Ошибка удаления:', e); // Обработка ошибок
             }
-        });
-        loadImagesFromLocalStorage();
-        setRandomHeroImage();
-    })
+        }
+    }
+})})
