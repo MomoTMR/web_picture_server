@@ -20,7 +20,9 @@
      <div class="app-container">
          <header class="app-header">
              <h1 class="app-title">Upload Photos</h1>
-             <p class="app-subtitle">Upload selfies, memes, or any fun pictures here.</p>
+             <div>
+                 <p class="app-subtitle">Upload selfies, memes, or any fun pictures here.</p>
+             </div>
          </header>
          <nav class="app-nav">
             <button data-view="upload" class="app-nav__button active">Upload</button>
@@ -59,9 +61,11 @@
                          <div class="image-item__url">
                              <a href="#" target="_blank">https://sharefile.xyz/file.jpg</a>
                          </div>
+                         <div class="image-item__date">0000-00-00 00:00</div> <!-- Дата + время (YYYY-MM-DD HH:MM) -->
                          <div class="image-item__delete">
                              <button class="delete-btn"><i class="fas fa-trash-alt"></i></button>
                          </div>
+                         <div class="image-item__size">0 Bytes</div> <!-- Размер файла (байты, форматированный) -->
                      </li>
                  </template>
              </div>

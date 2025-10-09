@@ -25,13 +25,18 @@ document.addEventListener('DOMContentLoaded', () => {
         'assets/images/dog2.png',
         'assets/images/dog3.png',
     ];
-    let uploadedImages = [];
+//    let uploadedImages = [];
 
+    // Установка случайного фонового изображения для hero
     function setRandomHeroImage() {
         const randomIndex = Math.floor(Math.random() * heroImages.length);
         const randomImage = heroImages[randomIndex];
         heroPage.style.backgroundImage = `url(${randomImage})`;
     }
+
+    // Инициализация фона
+    setRandomHeroImage();
+
 
     gotoAppButton.addEventListener(
         'click',
@@ -75,7 +80,7 @@ document.addEventListener('DOMContentLoaded', () => {
             .then(data => {
                 if (data.status === 'success') {
                     urlInput.value = data.url;
-                    uploadedImages.push({ id: Date.now(), name: file.name, url: data.url });
+//                    uploadedImages.push({ id: Date.now(), name: file.name, url: data.url });
                     if (imagesView.classList.contains('hidden')) {
                     } else {
                         renderImages();
@@ -120,7 +125,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let currentPage = 1;
 
+        // Функция для форматирования размера в байтах (Bytes/KB/MB/GB)
+        function formatBytes(bytes) {
+            if (bytes === 0) return '0 Bytes';
+            const k = 1024;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+            }
+
         async function renderImages(page = 1) {
+            currentPage = page;
             try {
                 const response = await fetch(`/images-list?page=${page}`);
                 const data = await response.json();
@@ -143,9 +158,26 @@ document.addEventListener('DOMContentLoaded', () => {
                     const templateClone = imageItemTemplate.content.cloneNode(true);
                     templateClone.querySelector('.image-item').dataset.id = image.id;
                     templateClone.querySelector('.image-item__name span').textContent = image.original_name;
+
+                    // Отображение даты + времени (YYYY-MM-DD HH:MM)
+                    const dateElement = templateClone.querySelector('.image-item__date');
+                    if (image.upload_time) {
+                        const parts = image.upload_time.split(' ');
+                        const timePart = parts[0].slice(11,16)
+                        const datePart = parts[0].split('T').slice(0, 1); // YYYY-MM-DD
+                        dateElement.textContent = `${datePart} ${timePart}`;
+                    } else {
+                        dateElement.textContent = 'N/A';
+                    }
+
                     const urlLink = templateClone.querySelector('.image-item__url a');
                     urlLink.href = `/images/${image.filename}`;
                     urlLink.textContent = `/images/${image.filename}`;
+
+                    // Отображение размера файла
+                    const sizeElement = templateClone.querySelector('.image-item__size');
+                    sizeElement.textContent = formatBytes(image.size || 0); // Если size нет, покажет 0 Bytes
+
                     imageList.appendChild(templateClone);
                 });
 
