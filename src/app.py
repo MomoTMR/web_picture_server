@@ -5,23 +5,25 @@ import re
 import logging
 import json
 import os
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 import uuid
+import io
+from PIL import Image  # Импорт Pillow для обработки изображений
 
-from database import init_database, test_connection, get_connection
+from database import init_database, get_connection
 
-STATIC_FILES_DIR = 'static'
 UPLOAD_DIR = 'images'
+THUMBNAIL_DIR = 'thumbnails'  # Новая директория для thumbnails
 MAX_FILE_SIZE = 5 * 1024 * 1024
+MAX_RESIZE = (1920, 1920)  # Макс размер оригинала
+THUMB_SIZE = (200, 200)  # Размер thumbnail
 ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif']
 log_dir = 'logs'
 
-# Создание директорий, если их нет
-if not os.path.exists(UPLOAD_DIR):
-    os.makedirs(UPLOAD_DIR)
-
-if not os.path.exists(log_dir):
-    os.makedirs(log_dir)
+# Создание директорий
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(THUMBNAIL_DIR, exist_ok=True)
+os.makedirs(log_dir, exist_ok=True)
 
 # Настройка логов
 logging.basicConfig(
@@ -40,54 +42,44 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-type', content_type)
         self.end_headers()
 
-    def _get_content_type(self, file_path):
-        if file_path.endswith('.html'):
-            return 'text/html'
-        elif file_path.endswith('.css'):
-            return 'text/css'
-        elif file_path.endswith('.js'):
-            return 'application/javascript'
-        elif file_path.endswith(('.png', '.jpg', '.jpeg', '.gif')):
-            return 'image/' + file_path.split('.')[-1]
-        else:
-            return 'application/octet-stream'
-
-    # ---------- GET: раздача картинок и статики ----------
+    # ---------- GET: раздача списка изображений ----------
     def do_GET(self):
         parsed_path = urlparse(self.path)
         if parsed_path.path == '/images-list':
             try:
-                page = int(parsed_path.query.split('=')[1]) if parsed_path.query else 1
+                query_params = parse_qs(parsed_path.query)
+                page = int(query_params.get('page', ['1'])[0])  # Безопасный парсинг
                 offset = (page - 1) * 10
 
                 conn = get_connection()
-                cursor = conn.cursor()
+                if not conn:
+                    raise Exception("Нет подключения к БД")
 
-                # Получаем общее количество записей
-                cursor.execute("SELECT COUNT(*) FROM images")
-                total_images = cursor.fetchone()[0]
-                total_pages = (total_images + 9) // 10  # Округление вверх
+                with conn.cursor() as cursor:
+                    # Общее количество
+                    cursor.execute("SELECT COUNT(*) FROM images")
+                    total_images = cursor.fetchone()[0]
+                    total_pages = (total_images + 9) // 10
 
-                # Получаем записи с пагинацией
-                cursor.execute("""
-                    SELECT id, filename, original_name, size, upload_time, file_type
-                    FROM images
-                    ORDER BY upload_time DESC
-                    LIMIT 10 OFFSET %s
-                """, (offset,))
+                    # Записи с пагинацией
+                    cursor.execute("""
+                        SELECT id, filename, thumbnail_filename, original_name, size, upload_time, file_type
+                        FROM images
+                        ORDER BY upload_time DESC
+                        LIMIT 10 OFFSET %s
+                    """, (offset,))
 
-                rows = cursor.fetchall()
-                cursor.close()
-                conn.close()
+                    rows = cursor.fetchall()
 
                 response = {
                     'images': [{
                         'id': row[0],
                         'filename': row[1],
-                        'original_name': row[2],
-                        'size': row[3],
-                        'upload_time': row[4].isoformat(),
-                        'file_type': row[5]
+                        'thumbnail_filename': row[2],
+                        'original_name': row[3],
+                        'size': row[4],
+                        'upload_time': row[5].isoformat(),
+                        'file_type': row[6]
                     } for row in rows],
                     'pagination': {
                         'current_page': page,
@@ -101,181 +93,201 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps(response).encode('utf-8'))
                 logging.info(f"Получен список изображений: {len(response['images'])} записей")
 
+            except (ValueError, IndexError, KeyError):
+                logging.error("Ошибка парсинга query для страницы")
+                self._set_headers(400, 'application/json')
+                self.wfile.write(json.dumps({'error': 'Неверный параметр page'}).encode('utf-8'))
             except Exception as e:
                 logging.error(f"Ошибка получения списка: {e}")
                 self._set_headers(500, 'application/json')
                 self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
         else:
-            logging.warning(f"Действие: Неожиданный GET запрос: {self.path}. Возможно, Nginx не настроен корректно или это ошибка клиента.")
-            self._set_headers(404, 'text/plain')
-            self.wfile.write(b"404 Not Found (Handled by Nginx for static files, or unexpected backend request)")
-
-
-    # ---------- POST: загрузка файлов ----------
-    def do_POST(self):
-        parsed_path = urlparse(self.path)
-        if parsed_path.path == '/upload':
-            # 1. Получаем заголовок Content-Type
-            logging.info("Начата загрузка файла...")
-            content_type_header = self.headers.get('Content-Type')
-            if not content_type_header or not content_type_header.startswith('multipart/form-data'):
-                logging.warning("Действие: Ошибка загрузки - некорректный Content-Type.")
-                self._set_headers(400, 'application/json')
-                response = {"status": "error", "message": "Ожидается multipart/form-data."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            # 2. Извлекаем boundary из Content-Type
-            try:
-                boundary = content_type_header.split('boundary=')[1].encode('utf-8')
-            except IndexError:
-                logging.warning("Действие: Ошибка загрузки - boundary не найден в Content-Type.")
-                self._set_headers(400, 'application/json')
-                response = {"status": "error", "message": "Boundary не найден."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            # 3. Читаем тело запроса
-            try:
-                content_length = int(self.headers['Content-Length'])
-                if content_length > MAX_FILE_SIZE * 2:  # Небольшой запас на служебную информацию multipart
-                    logging.warning(
-                        f"Действие: Ошибка загрузки - запрос превышает максимальный размер ({content_length} байт).")
-                    self._set_headers(413, 'application/json')  # Payload Too Large
-                    response = {"status": "error", "message": f"Запрос слишком большой."}
-                    self.wfile.write(json.dumps(response).encode('utf-8'))
-                    return
-
-                raw_body = self.rfile.read(content_length)
-            except (TypeError, ValueError):
-                logging.error("Ошибка: Некорректный Content-Length.")
-                self._set_headers(411, 'application/json')  # Length Required
-                response = {"status": "error", "message": "Некорректный Content-Length."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-            except Exception as e:
-                logging.error(f"Ошибка при чтении тела запроса: {e}")
-                self._set_headers(500, 'application/json')
-                response = {"status": "error", "message": "Ошибка при чтении запроса."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            # 4. Парсим multipart/form-data (упрощенно, только для одного файла)
-            parts = raw_body.split(b'--' + boundary)
-            file_data = None
-            filename = None
-
-            for part in parts:
-                if b'Content-Disposition: form-data;' in part and b'filename=' in part:
-                    try:
-                        headers_end = part.find(b'\r\n\r\n')
-                        headers_str = part[0:headers_end].decode('utf-8')
-
-                        # Извлекаем имя файла
-                        filename_match = re.search(r'filename="([^"]+)"', headers_str)
-                        if filename_match:
-                            filename = filename_match.group(1)
-
-                        # Извлекаем данные файла
-                        file_data = part[headers_end + 4:].strip()  # +4 для \r\n\r\n
-                        break
-                    except Exception as e:
-                        logging.error(f"Ошибка при парсинге части multipart: {e}")
-                        continue
-
-            if not file_data or not filename:
-                logging.warning(f"Действие: Ошибка загрузки - файл не найден в multipart-запросе.")
-                self._set_headers(400, 'application/json')
-                response = {"status": "error", "message": "Файл не найден в запросе."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            # Теперь у нас есть filename (строка) и file_data (bytes)
-            # 5. Проверки файла
-            file_size = len(file_data)
-            file_extension = os.path.splitext(filename)[1].lower()
-
-            if file_extension not in ALLOWED_EXTENSIONS:
-                logging.warning(f"Действие: Ошибка загрузки - неподдерживаемый формат файла ({filename})")
-                self._set_headers(400, 'application/json')
-                response = {"status": "error",
-                            "message": f"Неподдерживаемый формат файла. Допустимы: {', '.join(ALLOWED_EXTENSIONS)}"}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            if file_size > MAX_FILE_SIZE:
-                logging.warning(
-                    f"Действие: Ошибка загрузки - файл превышает максимальный размер ({filename}, {file_size} байт)")
-                self._set_headers(400, 'application/json')
-                response = {"status": "error",
-                            "message": f"Файл превышает максимальный размер {MAX_FILE_SIZE / (1024 * 1024):.0f}MB."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-                return
-
-            # 6. Сохранение файла
-            unique_filename = f"{uuid.uuid4().hex}{file_extension}"
-            target_path = os.path.join(UPLOAD_DIR, unique_filename)
-
-            try:
-                with open(target_path, 'wb') as f:
-                    f.write(file_data)
-
-                try:
-                    conn = get_connection()
-                    if conn:
-                        cursor = conn.cursor()
-                        insert_query = """
-                        INSERT INTO images (filename, original_name, size, file_type)
-                        VALUES (%s, %s, %s, %s)
-                        """
-                        cursor.execute(insert_query, (unique_filename, filename, file_size, file_extension[1:]))
-                        conn.commit()
-                        cursor.close()
-                        conn.close()
-                        logging.info(f"Метаданные сохранены в БД: {unique_filename}")
-                except Exception as e:
-                    logging.error(f"Ошибка сохранения метаданных в БД: {e}")
-
-                file_url = f"/images/{unique_filename}"
-                logging.info(
-                    f"Действие: Изображение '{filename}' (сохранено как '{unique_filename}') успешно загружено. Ссылка: {file_url}")
-                self._set_headers(200, 'application/json')
-                response = {
-                    "status": "success",
-                    "message": "Файл успешно загружен.",
-                    "filename": unique_filename,
-                    "url": file_url
-                }
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-
-            except Exception as e:
-                logging.error(f"Ошибка при сохранении файла '{filename}' в '{target_path}': {e}")
-                self._set_headers(500, 'application/json')
-                response = {"status": "error", "message": "Произошла ошибка при сохранении файла."}
-                self.wfile.write(json.dumps(response).encode('utf-8'))
-        else:
-            # Если POST запрос пришел не на /upload, то это неизвестный путь
-            logging.warning(f"Действие: Неизвестный POST запрос на: {self.path}")
             self._set_headers(404, 'text/plain')
             self.wfile.write(b"404 Not Found")
 
+    # ---------- POST: загрузка файлов с Pillow ----------
+    def do_POST(self):
+        parsed_path = urlparse(self.path)
+        if parsed_path.path != '/upload':
+            self._set_headers(404, 'text/plain')
+            self.wfile.write(b"404 Not Found")
+            return
+
+        logging.info("Начата загрузка файла...")
+        content_type_header = self.headers.get('Content-Type', '')
+        if not content_type_header.startswith('multipart/form-data'):
+            logging.warning("Некорректный Content-Type")
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Ожидается multipart/form-data."}).encode('utf-8'))
+            return
+
+        # Извлечение boundary (улучшено)
+        try:
+            boundary_match = re.search(r'boundary=([^;,]+)', content_type_header)
+            if not boundary_match:
+                raise ValueError("Boundary не найден")
+            boundary = boundary_match.group(1).encode('utf-8')
+        except ValueError:
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Boundary не найден."}).encode('utf-8'))
+            return
+
+        # Чтение тела
+        try:
+            content_length = int(self.headers['Content-Length'])
+            if content_length > MAX_FILE_SIZE * 1.5:  # Уменьшен запас
+                self._set_headers(413, 'application/json')
+                self.wfile.write(json.dumps({"status": "error", "message": "Запрос слишком большой."}).encode('utf-8'))
+                return
+            raw_body = self.rfile.read(content_length)
+        except (TypeError, ValueError):
+            self._set_headers(411, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Некорректный Content-Length."}).encode('utf-8'))
+            return
+        except Exception as e:
+            logging.error(f"Ошибка чтения тела: {e}")
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Ошибка чтения запроса."}).encode('utf-8'))
+            return
+
+        # Парсинг multipart (улучшено: поиск по Content-Disposition)
+        parts = raw_body.split(b'--' + boundary + b'\r\n')
+        file_data = None
+        filename = None
+        for part in parts:
+            if b'Content-Disposition: form-data; name="file"; filename=' in part:  # Предполагаем поле 'file'
+                try:
+                    headers_end = part.find(b'\r\n\r\n')
+                    if headers_end == -1:
+                        continue
+                    headers_str = part[:headers_end].decode('utf-8', errors='ignore')
+                    filename_match = re.search(r'filename="([^"]+)"', headers_str)
+                    if filename_match:
+                        filename = filename_match.group(1)
+                    file_data = part[headers_end + 4 : part.rfind(b'\r\n--')]  # До следующего boundary
+                    break
+                except Exception as e:
+                    logging.error(f"Ошибка парсинга части: {e}")
+                    continue
+
+        if not file_data or not filename:
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Файл не найден."}).encode('utf-8'))
+            return
+
+        # Проверки
+        file_size = len(file_data)
+        file_extension = os.path.splitext(filename)[1].lower()
+        if file_extension not in ALLOWED_EXTENSIONS:
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": f"Допустимы: {', '.join(ALLOWED_EXTENSIONS)}"}).encode('utf-8'))
+            return
+        if file_size > MAX_FILE_SIZE:
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": f"Макс {MAX_FILE_SIZE / (1024*1024):.0f}MB"}).encode('utf-8'))
+            return
+
+        # Pillow: Валидация и обработка
+        try:
+            image = Image.open(io.BytesIO(file_data))
+            if image.format not in ['JPEG', 'PNG', 'GIF']:  # MIME-подобная проверка
+                raise ValueError("Неверный формат изображения")
+
+            # Ресайз оригинала если нужно
+            image = image.convert('RGB') if image.mode in ('RGBA', 'P') else image
+            if max(image.size) > max(MAX_RESIZE):
+                image.thumbnail(MAX_RESIZE, Image.Resampling.LANCZOS)
+
+            # Сохранение оригинала (JPEG для оптимизации)
+            unique_filename = f"{uuid.uuid4().hex}.jpg"
+            target_path = os.path.join(UPLOAD_DIR, unique_filename)
+            image.save(target_path, 'JPEG', quality=85, optimize=True)
+            original_size = os.path.getsize(target_path)
+
+            # Thumbnail
+            thumb = image.copy()
+            thumb.thumbnail(THUMB_SIZE, Image.Resampling.LANCZOS)
+            thumb_filename = f"{uuid.uuid4().hex}_thumb.jpg"
+            thumb_path = os.path.join(THUMBNAIL_DIR, thumb_filename)
+            thumb.save(thumb_path, 'JPEG', quality=80, optimize=True)
+            thumb_size = os.path.getsize(thumb_path)
+
+            file_type = 'image/jpeg'  # После обработки
+
+        except Exception as e:
+            logging.error(f"Pillow ошибка: {e}")
+            self._set_headers(400, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Неверное изображение."}).encode('utf-8'))
+            return
+
+        # Сохранение в БД
+        conn = get_connection()
+        if not conn:
+            # Cleanup при ошибке БД
+            os.remove(target_path)
+            os.remove(thumb_path)
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Ошибка БД."}).encode('utf-8'))
+            return
+
+        try:
+            with conn.cursor() as cursor:
+                insert_query = """
+                INSERT INTO images (filename, thumbnail_filename, original_name, size, thumbnail_size, file_type)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """
+                cursor.execute(insert_query, (unique_filename, thumb_filename, filename, original_size, thumb_size, file_type))
+                conn.commit()
+            logging.info(f"Изображение '{filename}' загружено: {unique_filename}, thumb: {thumb_filename}")
+            self._set_headers(200, 'application/json')
+            self.wfile.write(json.dumps({
+                "status": "success",
+                "message": "Файл загружен.",
+                "filename": unique_filename,
+                "thumbnail": f"/thumbnails/{thumb_filename}",
+                "url": f"/images/{unique_filename}"
+            }).encode('utf-8'))
+        except Exception as e:
+            logging.error(f"Ошибка БД: {e}")
+            # Cleanup
+            os.remove(target_path)
+            os.remove(thumb_path)
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({"status": "error", "message": "Ошибка сохранения метаданных."}).encode('utf-8'))
+        finally:
+            conn.close()
+
+    # ---------- DELETE: удаление ----------
     def do_DELETE(self):
         parsed_path = urlparse(self.path)
         match = re.match(r'/delete/(\d+)', parsed_path.path)
-        if match:
-            image_id = int(match.group(1))
-            try:
-                conn = get_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT filename FROM images WHERE id = %s", (image_id,))
+        if not match:
+            self._set_headers(404, 'application/json')
+            self.wfile.write(json.dumps({'error': 'Неверный путь'}).encode('utf-8'))
+            return
+
+        image_id = int(match.group(1))
+        conn = get_connection()
+        if not conn:
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({'error': 'Ошибка БД'}).encode('utf-8'))
+            return
+
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT filename, thumbnail_filename FROM images WHERE id = %s", (image_id,))
                 result = cursor.fetchone()
                 if result:
-                    filename = result[0]
+                    filename, thumb_filename = result
                     file_path = os.path.join(UPLOAD_DIR, filename)
+                    thumb_path = os.path.join(THUMBNAIL_DIR, thumb_filename) if thumb_filename else None
                     cursor.execute("DELETE FROM images WHERE id = %s", (image_id,))
+                    conn.commit()
+
                     if os.path.exists(file_path):
                         os.remove(file_path)
-                        conn.commit()
+                    if thumb_path and os.path.exists(thumb_path):
+                        os.remove(thumb_path)
 
                     logging.info(f"Изображение {filename} удалено")
                     self._set_headers(200, 'application/json')
@@ -283,13 +295,12 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     self._set_headers(404, 'application/json')
                     self.wfile.write(json.dumps({'error': 'Не найдено'}).encode('utf-8'))
-                cursor.close()
-                conn.close()
-            except Exception as e:
-                logging.error(f"Ошибка удаления: {e}")
-                self._set_headers(500, 'application/json')
-                self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
-
+        except Exception as e:
+            logging.error(f"Ошибка удаления: {e}")
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+        finally:
+            conn.close()
 
 def run_server(server_class=http.server.HTTPServer, handler_class=ImageHostingHandler, port=8000):
     """Запускает сервер."""
@@ -306,22 +317,12 @@ def run_server(server_class=http.server.HTTPServer, handler_class=ImageHostingHa
 def initialize_app():
     """Инициализация приложения: проверяет БД и создает таблицу."""
     logging.info("Инициализация приложения...")
-
-    # 1. Тестируем подключение к БД
-    if test_connection():
-        logging.info("Подключение к базе данных успешно")
-
-        # 2. Инициализируем таблицы
-        if init_database():
-            logging.info("База данных инициализирована и готова")
-        else:
-            logging.error("Ошибка инициализации базы данных: таблица не создана")
-            return False
+    if init_database():
+        logging.info("База данных инициализирована и готова")
+        return True
     else:
         logging.error("Не удалось подключиться к базе данных. Проверьте настройки Docker Compose.")
         return False
-
-    return True
 
 if __name__ == '__main__':
     if initialize_app():

@@ -1,6 +1,8 @@
 /images
 /logs
+/.idea
+/.venv
 .venv
-venv
 images
 logs
+.idea
