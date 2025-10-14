@@ -1,10 +1,12 @@
-/images
-/logs
-/idea
-/.venv
-/.idea
-.idea
-.venv
-venv
-images
-logs
+# IDE и временные файлы
+.idea/
+*.iml
+
+# Виртуальное окружение
+.venv/
+venv/
+env/
+
+# Логи и изображения (если это ваш проект)
+logs/
+images/
