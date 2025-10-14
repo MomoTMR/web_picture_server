@@ -13,7 +13,6 @@ DB_CONFIG = {
 
 
 def get_connection():
-    """Создает подключение к базе данных"""
     try:
         conn = psycopg2.connect(**DB_CONFIG)
         return conn
@@ -24,7 +23,6 @@ def get_connection():
 
 
 def test_connection():
-    """Проверяет подключение к базе данных"""
     conn = get_connection()
     if conn:
         try:
