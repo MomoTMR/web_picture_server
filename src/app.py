@@ -7,12 +7,15 @@ import json
 import os
 from urllib.parse import urlparse
 import uuid
+import io
+from PIL import Image
 
 from database import init_database, test_connection, get_connection
 
 STATIC_FILES_DIR = 'static'
 UPLOAD_DIR = 'images'
 MAX_FILE_SIZE = 5 * 1024 * 1024
+MAX_RESIZE = (1920, 1920)  # Максимальный размер для ресайза
 ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif']
 log_dir = 'logs'
 
@@ -212,14 +215,48 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps(response).encode('utf-8'))
                 return
 
-            # 6. Сохранение файла
-            unique_filename = f"{uuid.uuid4().hex}{file_extension}"
-            target_path = os.path.join(UPLOAD_DIR, unique_filename)
-
+            # 6. Обработка с Pillow: валидация, ресайз, оптимизация
+            unique_filename = None
+            actual_size = None
             try:
-                with open(target_path, 'wb') as f:
-                    f.write(file_data)
+                # Открываем изображение для валидации
+                image = Image.open(io.BytesIO(file_data))
+                image.verify()  # Проверяем целостность
+                image = Image.open(io.BytesIO(file_data))  # Переоткрываем после verify
 
+                # Конвертируем в RGB, если нужно (для JPEG-совместимости)
+                if image.mode in ('RGBA', 'P'):
+                    image = image.convert('RGB')
+
+                # Ресайз, если изображение слишком большое
+                if max(image.size) > max(MAX_RESIZE):
+                    image.thumbnail(MAX_RESIZE, Image.Resampling.LANCZOS)
+
+                # Генерируем уникальное имя
+                unique_filename = f"{uuid.uuid4().hex}{file_extension}"
+                target_path = os.path.join(UPLOAD_DIR, unique_filename)
+
+                # Сохраняем оптимизированно в зависимости от формата
+                if file_extension in ['.jpg', '.jpeg']:
+                    image.save(target_path, 'JPEG', quality=85, optimize=True)
+                elif file_extension == '.png':
+                    image.save(target_path, 'PNG', optimize=True)
+                elif file_extension == '.gif':
+                    image.save(target_path, 'GIF', optimize=True)
+
+                actual_size = os.path.getsize(target_path)
+                logging.info(f"Изображение обработано Pillow: валидация и оптимизация прошли успешно")
+
+            except Exception as e:
+                logging.error(f"Ошибка обработки изображения с Pillow: {e}")
+                self._set_headers(400, 'application/json')
+                response = {"status": "error", "message": "Неверное или поврежденное изображение."}
+                self.wfile.write(json.dumps(response).encode('utf-8'))
+                return
+
+            # 7. Сохранение файла и метаданных
+            try:
+                # Сохраняем файл (уже сделано выше с Pillow)
                 try:
                     conn = get_connection()
                     if conn:
@@ -228,7 +265,7 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
                         INSERT INTO images (filename, original_name, size, file_type)
                         VALUES (%s, %s, %s, %s)
                         """
-                        cursor.execute(insert_query, (unique_filename, filename, file_size, file_extension[1:]))
+                        cursor.execute(insert_query, (unique_filename, filename, actual_size, file_extension[1:]))
                         conn.commit()
                         cursor.close()
                         conn.close()
