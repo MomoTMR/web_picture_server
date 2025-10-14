@@ -15,18 +15,16 @@ from database import init_database, test_connection, get_connection
 STATIC_FILES_DIR = 'static'
 UPLOAD_DIR = 'images'
 MAX_FILE_SIZE = 5 * 1024 * 1024
-MAX_RESIZE = (1920, 1920)  # Максимальный размер для ресайза
+MAX_RESIZE = (1920, 1920)
 ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif']
 log_dir = 'logs'
 
-# Создание директорий, если их нет
 if not os.path.exists(UPLOAD_DIR):
     os.makedirs(UPLOAD_DIR)
 
 if not os.path.exists(log_dir):
     os.makedirs(log_dir)
 
-# Настройка логов
 logging.basicConfig(
     level=logging.INFO,
     format='[%(asctime)s] %(levelname)s: %(message)s',
@@ -55,7 +53,6 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
         else:
             return 'application/octet-stream'
 
-    # ---------- GET: раздача картинок и статики ----------
     def do_GET(self):
         parsed_path = urlparse(self.path)
         if parsed_path.path == '/images-list':
@@ -71,12 +68,10 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
             conn = get_connection()
             cursor = conn.cursor()
 
-            # Получаем общее количество записей
             cursor.execute("SELECT COUNT(*) FROM images")
             total_images = cursor.fetchone()[0]
-            total_pages = (total_images + 9) // 10  # Округление вверх
+            total_pages = (total_images + 9) // 10
 
-            # Получаем записи с пагинацией
             cursor.execute("""
                 SELECT id, filename, original_name, size, upload_time, file_type
                 FROM images
@@ -119,7 +114,6 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
         self._set_headers(404, 'text/plain')
         self.wfile.write(b"404 Not Found (Handled by Nginx for static files, or unexpected backend request)")
 
-    # ---------- POST: загрузка файлов ----------
     def do_POST(self):
         parsed_path = urlparse(self.path)
         if parsed_path.path == '/upload':
@@ -170,7 +164,7 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
     def _read_request_body(self):
         try:
             content_length = int(self.headers['Content-Length'])
-            if content_length > MAX_FILE_SIZE * 2:  # Небольшой запас на служебную информацию multipart
+            if content_length > MAX_FILE_SIZE * 2:
                 logging.warning(
                     f"Действие: Ошибка загрузки - запрос превышает максимальный размер ({content_length} байт).")
                 self._send_json_response(413, {"status": "error", "message": f"Запрос слишком большой."})
@@ -195,13 +189,11 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
                     headers_end = part.find(b'\r\n\r\n')
                     headers_str = part[0:headers_end].decode('utf-8')
 
-                    # Извлекаем имя файла
                     filename_match = re.search(r'filename="([^"]+)"', headers_str)
                     if filename_match:
                         filename = filename_match.group(1)
 
-                    # Извлекаем данные файла
-                    file_data = part[headers_end + 4:].strip()  # +4 для \r\n\r\n
+                    file_data = part[headers_end + 4:].strip()
                     return file_data, filename
                 except Exception as e:
                     logging.error(f"Ошибка при парсинге части multipart: {e}")
@@ -233,20 +225,16 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
         target_path = os.path.join(UPLOAD_DIR, unique_filename)
 
         try:
-            # Открываем изображение для валидации
             image = Image.open(io.BytesIO(file_data))
-            image.verify()  # Проверяем целостность
-            image = Image.open(io.BytesIO(file_data))  # Переоткрываем после verify
+            image.verify()
+            image = Image.open(io.BytesIO(file_data))
 
-            # Конвертируем в RGB, если нужно (для JPEG-совместимости)
             if image.mode in ('RGBA', 'P'):
                 image = image.convert('RGB')
 
-            # Ресайз, если изображение слишком большое
             if max(image.size) > max(MAX_RESIZE):
                 image.thumbnail(MAX_RESIZE, Image.Resampling.LANCZOS)
 
-            # Сохраняем оптимизированно в зависимости от формата
             if file_extension in ['.jpg', '.jpeg']:
                 image.save(target_path, 'JPEG', quality=85, optimize=True)
             elif file_extension == '.png':
@@ -264,6 +252,7 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
             return None, None
 
     def _save_file_and_metadata(self, unique_filename, filename, actual_size):
+        target_path = os.path.join(UPLOAD_DIR, unique_filename)
         try:
             try:
                 conn = get_connection()
@@ -347,7 +336,6 @@ class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
 
 
 def run_server(server_class=http.server.HTTPServer, handler_class=ImageHostingHandler, port=8000):
-    """Запускает сервер."""
     server_address = ('', port)
     httpd = server_class(server_address, handler_class)
     logging.info(f"Сервер запущен на порту {port}")
@@ -359,14 +347,11 @@ def run_server(server_class=http.server.HTTPServer, handler_class=ImageHostingHa
     logging.info("Сервер остановлен.")
 
 def initialize_app():
-    """Инициализация приложения: проверяет БД и создает таблицу."""
     logging.info("Инициализация приложения...")
 
-    # 1. Тестируем подключение к БД
     if test_connection():
         logging.info("Подключение к базе данных успешно")
 
-        # 2. Инициализируем таблицы
         if init_database():
             logging.info("База данных инициализирована и готова")
         else:
